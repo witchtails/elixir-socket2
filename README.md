@@ -104,6 +104,8 @@ In order to connect to a TLS websocket, use the `secure: true` option:
 socket = Socket.Web.connect!("echo.websocket.org", secure: true)
 ```
 
+Make sure that you also pass SSL options required to setup a proper SSL connection along the `secure: true` option. See SSL client connection above.
+
 The `connect!` function also accepts other parameters, most notably the `path` parameter, which is used when the websocket server endpoint exists on a path below the domain ie. "example.com/websocket":
 
 ```elixir
@@ -119,6 +121,26 @@ case socket |> Socket.Web.recv!() do
     # process data
   {:ping, _ } ->
     socket |> Socket.Web.send!({:pong, ""})
+end
+```
+
+### Active websockets
+
+A client websocket also supports an active mode, where a process receives incoming data as Erlang messages. Pings are answered automatically. The messages are:
+
+- `{ :web, socket, data }` for a text or binary message; a fragmented message is delivered whole
+- `{ :web_pong, socket, cookie }` for a pong
+- `{ :web_closed, socket, reason }` when the connection is gone
+
+To use it, pass the `mode: :active` option to `connect!`. The messages go to the calling process, or to the one given with the `process: <pid>` option.
+
+```elixir
+socket = Socket.Web.connect!("echo.websocket.org", mode: :active, process: self())
+Socket.Web.send!(socket, { :text, "Hello" })
+
+receive do
+  { :web, ^socket, data } -> IO.puts("Received: " <> data)
+  { :web_closed, ^socket, reason } -> IO.puts("Closed: #{inspect(reason)}")
 end
 ```
 

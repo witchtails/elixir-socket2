@@ -96,17 +96,17 @@ defmodule Socket.Web do
     end
   end
 
-  defstruct [
-    :socket,
-    :version,
-    :path,
-    :origin,
-    :protocols,
-    :extensions,
-    :key,
-    :mask,
-    {:headers, %{}}
-  ]
+  defstruct socket: nil,
+            version: 13,
+            path: nil,
+            origin: nil,
+            protocols: [],
+            extensions: nil,
+            key: nil,
+            mask: false,
+            active_pid: nil,
+            target_pid: nil,
+            headers: %{}
 
   @type t :: %Socket.Web{
           socket: term,
@@ -116,7 +116,9 @@ defmodule Socket.Web do
           protocols: [String.t()],
           extensions: [String.t()],
           key: String.t(),
-          mask: boolean
+          mask: boolean,
+          active_pid: pid(),
+          target_pid: pid()
         }
 
   @spec headers(%{String.t() => String.t()}, Socket.t(), Keyword.t()) :: %{
@@ -140,6 +142,89 @@ defmodule Socket.Web do
   @spec key(String.t()) :: String.t()
   defp key(value) do
     :crypto.hash(:sha, value <> "258EAFA5-E914-47DA-95CA-C5AB0DC85B11") |> :base64.encode()
+  end
+
+  # Active Web socket process function.
+  #
+  # This loop is the only reader of the socket and it runs under a bare spawn/1,
+  # so every shape recv/2 can return has to be matched here: an unmatched one
+  # raises CaseClauseError, kills this process and takes a perfectly healthy
+  # connection down with it. The clauses below cover the whole of `packet()` —
+  # binary frames, the fragmented sequence of §5.4, pongs, and every close code,
+  # not only the abnormal one.
+  #
+  # `fragments` accumulates the payload of a fragmented message, in reverse.
+  defp active_websocket_process(self, fragments \\ []) do
+    case recv(self) do
+      # ---- unfragmented data ------------------------------------------------
+      {:ok, {:text, data}} ->
+        notify(self, {:web, self, data})
+        active_websocket_process(self)
+
+      {:ok, {:binary, data}} ->
+        notify(self, {:web, self, data})
+        active_websocket_process(self)
+
+      # ---- fragmented data (RFC 6455 §5.4) ----------------------------------
+      # The final frame is delivered as one message: the owner of a %Socket.Web{}
+      # is handed messages, not frames.
+      {:ok, {:fragmented, :end, data}} ->
+        notify(self, {:web, self, IO.iodata_to_binary(Enum.reverse([data | fragments]))})
+        active_websocket_process(self)
+
+      {:ok, {:fragmented, :continuation, data}} ->
+        active_websocket_process(self, [data | fragments])
+
+      # First frame of a fragmented message (opcode :text or :binary).
+      {:ok, {:fragmented, _opcode, data}} ->
+        active_websocket_process(self, [data])
+
+      # ---- control frames ---------------------------------------------------
+      # §5.5.3: the pong MUST carry the application data of the ping it answers.
+      # Answering with an empty payload makes a peer that matches its own cookie
+      # (Kamailio's websocket keep-alive does) conclude the connection is dead.
+      {:ok, {:ping, cookie}} ->
+        case send(self, {:pong, cookie}) do
+          :ok -> active_websocket_process(self, fragments)
+          {:error, reason} -> closed(self, reason)
+        end
+
+      {:ok, {:pong, cookie}} ->
+        notify(self, {:web_pong, self, cookie})
+        active_websocket_process(self, fragments)
+
+      # §5.5.1: a close frame is answered with one, then the transport goes.
+      # 1006 is not a frame the peer sent: the transport is already gone.
+      {:ok, :close} ->
+        drop(self, :normal)
+        closed(self, :normal)
+
+      {:ok, {:close, :abnormal, nil}} ->
+        closed(self, :abnormal)
+
+      {:ok, {:close, reason, _data}} ->
+        drop(self, reason)
+        closed(self, reason)
+
+      # ---- transport error --------------------------------------------------
+      {:error, reason} ->
+        closed(self, reason)
+    end
+  end
+
+  defp notify(%W{target_pid: nil}, _message), do: :ok
+  defp notify(%W{target_pid: pid}, message), do: Kernel.send(pid, message)
+
+  # The reason is carried to the owner: a connection that goes away is a
+  # diagnostic, and `{:web_closed, socket}` alone said only "gone".
+  defp closed(self, reason) do
+    notify(self, {:web_closed, self, reason})
+    nil
+  end
+
+  defp drop(self, reason) do
+    close(self, reason, wait: false)
+    abort(self)
   end
 
   @doc """
@@ -325,7 +410,27 @@ defmodule Socket.Web do
 
     client |> Socket.packet!(:raw)
 
-    %W{socket: client, version: 13, path: path, origin: origin, key: handshake, mask: true}
+    self = %Socket.Web{
+      socket: client,
+      version: 13,
+      path: path,
+      origin: origin,
+      key: handshake,
+      mask: true
+    }
+
+    if local[:mode] == :active do
+      target_pid =
+        if is_nil(local[:process]) do
+          self()
+        else
+          local[:process]
+        end
+
+      process(self, target_pid) |> active(true)
+    else
+      self
+    end
   end
 
   @doc """
@@ -506,7 +611,7 @@ defmodule Socket.Web do
 
     client |> Socket.packet!(:raw)
 
-    %W{
+    %Socket.Web{
       socket: client,
       origin: headers["origin"],
       path: path,
@@ -563,6 +668,8 @@ defmodule Socket.Web do
         {:extensions, _} -> true
         {:handshake, _} -> true
         {:headers, _} -> true
+        {:process, _} -> true
+        {:mode, _} -> true
         _ -> false
       end)
 
@@ -997,5 +1104,105 @@ defmodule Socket.Web do
   @spec abort(t) :: :ok | {:error, error}
   def abort(%W{socket: socket}) do
     Socket.Stream.close(socket)
+  end
+
+  def process(self, pid) when is_map(self) and is_pid(pid) do
+    # TODO if pid is changed kill the old process and restart a new active process
+    Map.put(self, :target_pid, pid)
+  end
+
+  @doc """
+  Start or stop the reader process that turns incoming frames into messages.
+
+  Stopping it kills that process. It is blocked in `recv/2` most of its life
+  and never reaches its mailbox, so nothing else stops it on the spot. Close
+  the socket or arm it again rather than reading it passively afterwards: a
+  frame may have been half read when the reader went away.
+  """
+  @spec active(t, boolean) :: t
+  def active(self, true) when is_map(self) do
+    if self.active_pid != nil and Process.alive?(self.active_pid) do
+      self
+    else
+      # The reader puts its own socket in every message it sends, so it has to
+      # hold the struct that already knows its pid. It waits for that struct
+      # instead of being handed a copy taken before the spawn.
+      active_pid =
+        spawn(fn ->
+          receive do
+            {:socket, socket} -> active_websocket_process(socket)
+          end
+        end)
+
+      self = Map.put(self, :active_pid, active_pid)
+      Kernel.send(active_pid, {:socket, self})
+
+      self
+    end
+  end
+
+  def active(self, false) when is_map(self) do
+    if self.active_pid != nil and Process.alive?(self.active_pid) do
+      Process.exit(self.active_pid, :kill)
+    end
+
+    Map.put(self, :active_pid, nil)
+  end
+
+  # ------------------ Socket protocol implementation for WebSocket ----
+  defimpl Socket.Protocol do
+    require Record
+
+    def equal?(self = %Socket.Web{}, other) when is_tuple(other) do
+      self.socket == other
+    end
+
+    def equal?(self = %Socket.Web{}, other) do
+      self == other
+    end
+
+    def equal?(_, _) do
+      false
+    end
+
+    def accept(self = %Socket.Web{}, options \\ []) do
+      Socket.Web.accept(self, options)
+    end
+
+    def options(self = %Socket.Web{}, opts) do
+      Socket.options(self.socket, opts)
+    end
+
+    def packet(self = %Socket.Web{}, _type) do
+      self
+    end
+
+    def process(self = %Socket.Web{}, pid) do
+      Socket.Web.process(self, pid)
+    end
+
+    def active(self = %Socket.Web{}) do
+      Socket.Web.active(self, true)
+    end
+
+    def active(self = %Socket.Web{}, :once) do
+      self
+    end
+
+    def passive(self = %Socket.Web{}) do
+      Socket.Web.active(self, false)
+    end
+
+    def local(self = %Socket.Web{}) do
+      Socket.local(self.socket)
+    end
+
+    def remote(self = %Socket.Web{}) do
+      Socket.remote(self.socket)
+    end
+
+    def close(self = %Socket.Web{}) do
+      Socket.Web.close(self)
+    end
   end
 end
